@@ -1,0 +1,8 @@
+{
+  "name": "kami-subs-extension-tests",
+  "private": true,
+  "description": "Test harness for the Kami Subs extension service worker and offscreen document (node:test, zero dependencies).",
+  "scripts": {
+    "test": "node --test"
+  }
+}

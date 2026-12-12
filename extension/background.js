@@ -11,6 +11,7 @@ let wsState = 'idle';           // idle | connecting | connected | error | close
 let backendState = 'unknown';   // unknown | starting | up | down | unavailable
 let backendInfo = {};           // { pid?, wsUrl?, lastError? }
 let nativePort = null;          // chrome.runtime.Port to native host, or null
+const backendLogRing = [];      // last ~80 backend stdout/stderr lines, tailed live in the popup
 
 async function hasOffscreenDocument() {
   if (chrome.runtime.getContexts) {
@@ -95,7 +96,10 @@ function connectNative() {
         console.error('[kami-subs native]', msg.message);
         break;
       case 'log':
-        // Backend stdout/stderr, surfaced for debugging. Comment out if noisy.
+        // Backend stdout/stderr — ring-buffered so the popup can show a live
+        // tail ("Backend logs"); also echoed to the service worker console.
+        backendLogRing.push(msg.line);
+        if (backendLogRing.length > 80) backendLogRing.shift();
         console.log('[kami-backend]', msg.line);
         break;
     }
@@ -131,11 +135,20 @@ async function ensureBackend(settings) {
   // Pull whisper settings off the popup settings object if present.
   const startMsg = {
     type: 'start',
+    engine:     settings.engine     || undefined,
     model:      settings.model      || undefined,
     device:     settings.device     || undefined,
     compute:    settings.compute    || undefined,
     translator: settings.translator || undefined,
   };
+  // Keep the spawned backend on the same host:port the offscreen document
+  // will dial (settings.backendUrl). Without this the launcher falls back to
+  // its own default port and can "already_up"-attach to an unrelated service.
+  const beMatch = /^wss?:\/\/([^:/?#]+):(\d+)/.exec(settings.backendUrl || '');
+  if (beMatch) {
+    startMsg.host = beMatch[1];
+    startMsg.port = parseInt(beMatch[2], 10);
+  }
   backendState = 'starting';
   try {
     nativePort.postMessage(startMsg);
@@ -255,6 +268,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           sendResponse({ isCapturing, activeTabId, wsState, backendState, backendInfo });
           break;
         }
+        case 'overlay:check': {
+          // Content script on page load asks whether this tab is the capture
+          // tab before restoring the overlay from storage. sender.tab is only
+          // present for content-script senders; popup senders get false.
+          sendResponse({ isCaptureTab: !!(sender.tab && sender.tab.id === activeTabId) });
+          break;
+        }
+        case 'backend:logs': {
+          sendResponse({ lines: backendLogRing.slice() });
+          break;
+        }
         case 'ws:state': {
           wsState = msg.state;
           break;
@@ -266,6 +290,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               await chrome.tabs.sendMessage(activeTabId, {
                 type: 'overlay:text',
                 text: msg.text,
+                raw: msg.raw || '',
+                bilingual: msg.bilingual !== false,
                 isFinal: msg.isFinal
               });
             } catch (e) { /* ignore */ }

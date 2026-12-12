@@ -8,12 +8,34 @@ const MAX_VISIBLE_CHARS = 180;
 // line stays put; it only fades once speech actually stops for a few seconds.
 const CLEAR_AFTER_MS = 4000;
 
+// Per-span base direction from the first strong (letter) character: the
+// Hebrew/Arabic blocks are RTL, everything else renders LTR. Replaces the old
+// hardcoded dir='rtl' on the container so bilingual lines with mixed-direction
+// spans (e.g. an English translation over an Arabic original) each resolve
+// with their own direction instead of fighting one container.
+const RTL_CHAR = /[\u0591-\u08FF\uFB1D-\uFDFD\uFE70-\uFEFF]/;
+const LTR_CHAR = /[A-Za-z\u00C0-\u024F\u0370-\u03FF\u3041-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7A3]/;
+function detectDir(s) {
+  for (const ch of s || '') {
+    if (RTL_CHAR.test(ch)) return 'rtl';
+    if (LTR_CHAR.test(ch)) return 'ltr';
+  }
+  return 'ltr';
+}
+
 let overlayEl = null;
 let textEl = null;
+let origEl = null;
 let hideTimer = null;
 let trackedVideo = null;
 let resizeObserver = null;
 let scrollHandler = null;
+let lastText = '';
+let lastRaw = '';
+// Display-only settings the user can flip live from the popup while capture
+// is running. Kept in sync via chrome.storage.onChanged so Bilingual / Font
+// size / Position apply immediately — no stop/start cycle needed.
+let displaySettings = { bilingual: true, fontSize: 28, position: 'bottom' };
 
 function pickPrimaryVideo() {
   const videos = Array.from(document.querySelectorAll('video'));
@@ -41,6 +63,11 @@ function ensureOverlay(settings) {
   if (overlayEl && overlayEl.isConnected) {
     const host = currentOverlayHost();
     if (overlayEl.parentNode !== host) host.appendChild(overlayEl);
+    // Reuse path must apply settings too: the overlay can pre-exist this
+    // call (e.g. overlay:text raced ahead of the storage-restore mount()),
+    // in which case the creation-time applySettings never ran for the
+    // current settings and font size / position would stay at defaults.
+    applySettings(settings);
     return overlayEl;
   }
   // Service-worker restarts or stale content-script reloads can leave orphan
@@ -49,10 +76,12 @@ function ensureOverlay(settings) {
   document.querySelectorAll('#' + OVERLAY_ID).forEach(n => n.remove());
   overlayEl = document.createElement('div');
   overlayEl.id = OVERLAY_ID;
-  overlayEl.setAttribute('dir', 'rtl');
   textEl = document.createElement('span');
   textEl.className = 'kami-subs-text';
   overlayEl.appendChild(textEl);
+  origEl = document.createElement('span');
+  origEl.className = 'kami-subs-orig';
+  overlayEl.appendChild(origEl);
   currentOverlayHost().appendChild(overlayEl);
   applySettings(settings || {});
   return overlayEl;
@@ -94,6 +123,10 @@ function positionOverlayOverVideo() {
 }
 
 function trackVideo() {
+  // Guard against double-mount: drop any listeners/observer from a previous
+  // trackVideo call, otherwise the overwritten scrollHandler reference leaks
+  // (positionOverlayOverVideo would run twice per scroll/resize event).
+  untrackVideo();
   trackedVideo = pickPrimaryVideo();
   if (resizeObserver) try { resizeObserver.disconnect(); } catch (e) {}
   if (window.ResizeObserver && trackedVideo) {
@@ -117,7 +150,14 @@ function untrackVideo() {
 }
 
 function mount(settings) {
-  ensureOverlay(settings);
+  if (settings) {
+    displaySettings = {
+      bilingual: settings.bilingual !== false,
+      fontSize: settings.fontSize || 28,
+      position: settings.position || 'bottom',
+    };
+  }
+  ensureOverlay(displaySettings);
   trackVideo();
   // Don't reveal the overlay until we actually have text — otherwise the user
   // sees an empty black padded box during the seconds before the first chunk.
@@ -131,19 +171,35 @@ function unmount() {
   document.querySelectorAll('#' + OVERLAY_ID).forEach(n => n.remove());
   overlayEl = null;
   textEl = null;
+  origEl = null;
+  lastText = '';
+  lastRaw = '';
 }
 
-function setText(text) {
-  if (!overlayEl) ensureOverlay({});
+function setText(text, raw) {
+  if (!overlayEl) ensureOverlay(displaySettings);
   let t = (text || '').trim();
+  let o = (raw || '').trim();
   if (!t) {
     // Empty transcript — hide instead of showing a blank black box.
-    overlayEl.classList.remove('kami-visible');
+    overlayEl.classList.remove('kami-visible', 'kami-bilingual');
     textEl.textContent = '';
+    if (origEl) origEl.textContent = '';
     return;
   }
   if (t.length > MAX_VISIBLE_CHARS) t = '…' + t.slice(-MAX_VISIBLE_CHARS);
+  if (o.length > MAX_VISIBLE_CHARS) o = '…' + o.slice(-MAX_VISIBLE_CHARS);
   textEl.textContent = t;
+  textEl.dir = detectDir(t);
+  // Bilingual mode: the source line goes under the translation, but only
+  // when it actually differs (pass-through translation would duplicate).
+  // The flag comes from displaySettings (live storage sync), not the message.
+  const showOrig = displaySettings.bilingual !== false && o && o !== t;
+  if (origEl) {
+    origEl.textContent = showOrig ? o : '';
+    origEl.dir = detectDir(o);
+    overlayEl.classList.toggle('kami-bilingual', !!showOrig);
+  }
   overlayEl.classList.add('kami-visible');
   positionOverlayOverVideo();
   // Reset the idle clear-timer on every update. The line persists through the
@@ -151,21 +207,32 @@ function setText(text) {
   if (hideTimer) clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
     if (overlayEl) {
-      overlayEl.classList.remove('kami-visible');
+      overlayEl.classList.remove('kami-visible', 'kami-bilingual');
       if (textEl) textEl.textContent = '';
+      if (origEl) origEl.textContent = '';
     }
     hideTimer = null;
   }, CLEAR_AFTER_MS);
 }
 
 function showError(msg) {
-  if (!overlayEl) ensureOverlay({});
+  if (!overlayEl) ensureOverlay(displaySettings);
+  if (origEl) origEl.textContent = '';
+  overlayEl.classList.remove('kami-bilingual');
   textEl.textContent = '⚠ ' + msg;
+  textEl.dir = detectDir(msg);
   overlayEl.classList.add('kami-visible', 'kami-error');
   if (hideTimer) clearTimeout(hideTimer);
+  // Same idle-clear behaviour as subtitle lines: the hint fades after
+  // CLEAR_AFTER_MS of silence so it can never hang on screen forever when
+  // the session goes quiet. The popup status line still surfaces the error.
   hideTimer = setTimeout(() => {
-    if (overlayEl) overlayEl.classList.remove('kami-error');
-  }, 4000);
+    if (overlayEl) {
+      overlayEl.classList.remove('kami-visible', 'kami-error');
+      if (textEl) textEl.textContent = '';
+    }
+    hideTimer = null;
+  }, CLEAR_AFTER_MS);
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
@@ -174,12 +241,39 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     case 'ping':            sendResponse({ ok: true }); return true;
     case 'overlay:mount':   mount(msg.settings); break;
     case 'overlay:unmount': unmount(); break;
-    case 'overlay:text':    setText(msg.text); break;
+    case 'overlay:text':    lastText = msg.text || ''; lastRaw = msg.raw || ''; setText(msg.text, msg.raw); break;
     case 'overlay:error':   showError(msg.message); break;
   }
 });
 
-// If the page loads while capture is already active, restore the overlay.
-chrome.storage.local.get(['isCapturing', 'activeTabId', 'settings'], (s) => {
-  if (s && s.isCapturing) mount(s.settings || {});
+// If the page loads while capture is already active, restore the overlay —
+// but only on the tab that is actually being captured. overlay:text and
+// overlay:unmount are only ever sent to activeTabId, so mounting unconditionally
+// would leave an invisible orphan overlay on every tab loaded during capture
+// (and it would never be cleaned up). Content scripts can't know their own
+// tab id, so ask the background.
+chrome.storage.local.get(['isCapturing', 'settings'], (s) => {
+  if (!s || !s.isCapturing) return;
+  chrome.runtime.sendMessage({ type: 'overlay:check' }, (res) => {
+    if (res && res.isCaptureTab) mount(s.settings || {});
+  });
+});
+
+// Live display-settings sync: the popup writes chrome.storage.local on every
+// change; applying them here means Bilingual / Font size / Position take
+// effect on the current line immediately. Audio-side settings (source/target
+// language, translator) still need a restart — they rebuild the server session.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== 'local' || !changes.settings) return;
+  const s = changes.settings.newValue || {};
+  displaySettings = {
+    bilingual: s.bilingual !== false,
+    fontSize: s.fontSize || 28,
+    position: s.position || 'bottom',
+  };
+  if (!overlayEl) return; // overlay not mounted yet — mount() picks it up
+  applySettings(displaySettings);
+  if (overlayEl.classList.contains('kami-visible') && lastText) {
+    setText(lastText, lastRaw); // re-render the current line with the new settings
+  }
 });

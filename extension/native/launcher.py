@@ -11,8 +11,8 @@ Protocol (Chrome <-> host):
   many bytes of UTF-8 JSON.
 
 Messages from extension -> host:
-  { "type": "start", "model"?: str, "device"?: str, "compute"?: str,
-    "translator"?: str, "host"?: str, "port"?: int }
+  { "type": "start", "engine"?: str, "model"?: str, "device"?: str,
+    "compute"?: str, "translator"?: str, "host"?: str, "port"?: int }
   { "type": "stop" }
   { "type": "status" }
 
@@ -44,7 +44,7 @@ VENV_PY = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
 SERVER_PY = BACKEND_DIR / "server.py"
 
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8765
+DEFAULT_PORT = 8766  # NOT 8765 — that port belongs to other local tools (e.g. pi).
 
 # Windows: prevent spawned backend from popping a console window.
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
@@ -114,6 +114,7 @@ class BackendManager:
 
         env = os.environ.copy()
         for k_env, k_cfg in (
+            ("KAMI_ENGINE", "engine"),
             ("KAMI_MODEL", "model"),
             ("KAMI_DEVICE", "device"),
             ("KAMI_COMPUTE", "compute"),

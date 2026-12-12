@@ -25,14 +25,14 @@ This is that.
 │ Chrome extension       │ ──── WebSocket ────▶ │ Python backend           │
 │  • tabCapture audio    │                      │  • faster-whisper        │
 │  • chunk + resample    │                      │  • translate → target    │
-│  • overlay subtitles   │ ◀── JSON transcripts │  • FastAPI WS @ :8765    │
+│  • overlay subtitles   │ ◀── JSON transcripts │  • FastAPI WS @ :8766    │
 └────────────────────────┘                      └──────────────────────────┘
         ▲                                                  ▲
         │  click Start                       launches via  │
         └─────────────  Native Messaging ──────────────────┘
 ```
 
-The backend stays on your machine. The extension talks to it over `ws://127.0.0.1:8765/ws`. The Native Messaging host lets the extension itself spawn the backend when you click Start, so you don't have to run a separate terminal.
+The backend stays on your machine. The extension talks to it over `ws://127.0.0.1:8766/ws`. The Native Messaging host lets the extension itself spawn the backend when you click Start, so you don't have to run a separate terminal.
 
 ---
 
@@ -101,14 +101,18 @@ To remove, run `uninstall.ps1` from the same folder.
 
 | Field | Default | Notes |
 |---|---|---|
-| Source language | Auto detect | Set explicitly to skip Whisper's lang detection |
-| Target language | Arabic | Translation target |
-| Whisper model | large-v3-turbo | `tiny`/`small` for CPU; `large-v3` for max quality |
-| Device | GPU (CUDA) | `cpu` if you don't have an NVIDIA GPU |
-| Translator | NLLB local | offline + stronger Arabic; `Google (online)` or `None` to switch |
-| Font size | 28px | Slider 14–56 |
-| Position | Bottom | Bottom / Top |
-| Backend URL | `ws://127.0.0.1:8765/ws` | Change if running the backend remotely |
+| Source language | Auto detect | Set explicitly to skip the ASR's lang detection |
+| Target language | Chinese (Traditional) | 15 options; applies on next Start |
+| Task | Translate | `Transcribe only` skips the translation stage |
+| Translator | LLM local | Strata Qwen4-35B with auto-fallback; `NLLB local` (offline), `Google` (online), `None` |
+| Device | Auto | GPU (CUDA) when available; `CPU` works but lags |
+| Font size | 28px | Slider 14–56, applies immediately |
+| Position | Bottom | Bottom / Top, applies immediately |
+| Bilingual | On | Original + translation stacked, applies immediately |
+| Backend URL | `ws://127.0.0.1:8766/ws` | Change if running the backend remotely |
+
+Language / task / translator / device / backend URL take effect on the next **Start**;
+font, position and bilingual apply immediately.
 
 ---
 
@@ -118,16 +122,43 @@ Set these before running `server.py` manually if you want to override defaults. 
 
 | Var | Default | Options |
 |---|---|---|
-| `KAMI_MODEL` | `large-v3-turbo` | `tiny`, `base`, `small`, `medium`, `large-v3`, `large-v3-turbo` |
-| `KAMI_DEVICE` | `cpu` | `cpu`, `cuda` |
+| `KAMI_MODEL` | unused | deprecated — Whisper weights were deleted; only read by the dead whisper path, which warns and falls back to Cohere |
+| `KAMI_ENGINE` | `cohere` | `cohere` (Cohere Transcribe 2 Nano, the only working engine) |
+| `KAMI_DEVICE` | `auto` | `auto`, `cpu`, `cuda` |
 | `KAMI_COMPUTE` | `int8` | `int8` (CPU), `float16` (GPU), `int8_float16` (low VRAM GPU) |
-| `KAMI_TRANSLATOR` | `nllb` | `nllb` (local NLLB-200), `google` (deep-translator), `none` |
+| `KAMI_TRANSLATOR` | `nllb` | `llm` (local Strata LLM — the popup default), `nllb` (local NLLB-200), `google` (deep-translator), `none` |
+| `KAMI_LLM_URL` | `http://127.0.0.1:8080/v1` | OpenAI-compatible endpoint for the local LLM translator |
+| `KAMI_LLM_KEY` | *(none)* | API key for the LLM endpoint, if it needs one |
+| `KAMI_LLM_MODEL` | `qwen4-35b-a3b-ud-q8_k_xl` | Model id served at `KAMI_LLM_URL` |
 | `KAMI_NLLB_MODEL` | `facebook/nllb-200-distilled-600M` | any NLLB-200 HF id (e.g. `…-1.3B`) |
 | `KAMI_SENT_MAX_CHUNKS` | `2` | flush the sentence buffer after N chunks even without punctuation (latency cap) |
 | `KAMI_SENT_MAX_CHARS` | `160` | flush the sentence buffer after N characters |
 | `KAMI_HOST` | `127.0.0.1` | bind host |
-| `KAMI_PORT` | `8765` | bind port |
+| `KAMI_PORT` | `8766` | bind port |
 | `KAMI_VAD` | `true` | Silero VAD pre-filtering (set `false` to disable) |
+| `KAMI_ENDPOINT_MODE` | `vad` | `vad` = segment on speech pauses (utterances); `fixed` = legacy fixed-clock chunks |
+| `KAMI_VAD_BACKEND` | `silero63` | VAD backend for endpointing: `silero63`, `firered`, `bundled` (see [VAD backends](#vad-backends)) |
+| `KAMI_MIN_SILENCE_MS` | `500` | trailing silence that closes an utterance (vad mode) |
+| `KAMI_MAX_UTTERANCE_S` | `4.0` | hard cap on one utterance (vad mode) |
+
+### VAD backends
+
+Utterance endpointing (`KAMI_ENDPOINT_MODE=vad`) segments the audio stream on
+speech boundaries instead of a fixed clock, so words are never cut mid-phoneme.
+Three interchangeable backends (`KAMI_VAD_BACKEND`):
+
+| Backend | Package | Notes |
+|---|---|---|
+| `silero63` (default) | `silero-vad[onnx-cpu]` (MIT) | silero-vad 6.3 ONNX — improved short-pause detection and near-zero end-of-speech latency vs the version bundled with faster-whisper. Float32 input, no extra setup. |
+| `firered` | `fireredvad` (Apache 2.0) | ~30% faster; vendor reports the best music/speech discrimination (FAR 2.69% vs Silero 9.41% on FLEURS-VAD-102) — try it for BGM-heavy streams (music, anime, singing). Needs a one-time weights download (see below). |
+| `bundled` | faster-whisper (MIT) | the older Silero VAD that ships inside faster-whisper. Escape hatch / comparison. |
+
+FireRedVAD weights (one-time, ~a few MB):
+
+```powershell
+cd backend
+.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('FireRedTeam/FireRedVAD', allow_patterns=['VAD/*'], local_dir='pretrained_models/FireRedVAD')"
+```
 
 **Local translation (`KAMI_TRANSLATOR=nllb`, the default):** runs Meta's NLLB-200 on your machine — offline, no rate limits, and noticeably better Arabic than the free Google endpoint. It needs a one-time setup to activate; until then the backend transparently falls back to Google, so nothing breaks on a fresh install. To enable the local path:
 
@@ -140,16 +171,58 @@ First run converts the weights to CTranslate2 format (cached in `backend/.nllb_c
 
 ---
 
+## Tests
+
+Both suites run offline in seconds — no models, no live server, no Chrome.
+
+**Backend (pytest)** — one-time dev install, then:
+
+```powershell
+cd backend
+.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+.venv\Scripts\python.exe -m pytest
+```
+
+| File | Covers |
+|---|---|
+| `test_config.py` | every `KAMI_*` env knob, defaults, validation |
+| `test_server_protocol.py` | WS layer with a fake session: config handshake, sample-rate guard, binary-first-message handling, error isolation, disconnect |
+| `test_chunk_handling.py` | chunk → VAD → ASR → translation pipeline: silence gate, streaming partials, utterance commit, hallucination drop, sentence buffering/render |
+| `test_transcription.py` | whisper + Cohere engine call shapes, audio normalization, forced language, segment joining, `looks_like_hallucination()` |
+| `test_translation.py` | fallback chain (NLLB → Google → LLM), request payloads, passthrough cases, `ends_sentence()` |
+| `test_vad_endpoint.py` | `VadEndpointer` segmentation × 3 VAD backends (silero63 / bundled / firered); a backend with missing deps/weights is **skipped, not failed** |
+| `test_launcher.py` | native-messaging integration — skipped unless `KAMI_RUN_INTEGRATION=1` |
+
+`pytest.ini` limits collection to `test_*.py`, so the manual probe scripts
+(`llm_test.py`, `gpu_smoke_test.py`, …) are never auto-imported.
+
+**Extension (node:test, zero dependencies)** — needs only Node ≥ 18:
+
+```powershell
+cd extension
+npm test
+```
+
+| File | Covers |
+|---|---|
+| `test/background.test.mjs` | service-worker wiring: capture start/stop, native-host lifecycle + graceful degradation, backend-log ring, tab removal, transcript forwarding |
+| `test/offscreen.test.mjs` | capture pipeline: mono mixdown, 48 kHz→16 kHz resampling, int16 conversion, WS reconnect backoff, `chunkSeconds` renegotiation, error surfacing |
+
+`test/chrome-stub.mjs` provides the fake `chrome.*` / DOM / WebSocket / AudioContext
+harness both extension suites share.
+
+---
+
 ## Troubleshooting
 
 **`Backend: native host missing — run install.ps1`**
 The Native Messaging host isn't registered. Re-run `extension\native\install.ps1`. If you previously installed it, check that the registry key `HKCU\Software\Google\Chrome\NativeMessagingHosts\com.kamisubs.host` points to the right path.
 
 **`cublas64_12.dll not found` or `cudnn64_9.dll not found` when launching with `KAMI_DEVICE=cuda`**
-The CUDA DLLs need to be in a directory Python can find. The backend tries to locate them automatically inside `.venv/Lib/site-packages/nvidia/*/bin` (installed as part of `nvidia-cublas-cu12` / `nvidia-cudnn-cu12`). If you installed faster-whisper without those pip packages, install them: `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`.
+The CUDA DLLs need to be in a directory Python can find. The backend tries to locate them automatically inside `.venv/Lib/site-packages/nvidia/*/bin` (installed as part of `nvidia-cublas-cu12` / `nvidia-cudnn-cu12`). If you installed the GPU stack without those pip packages, install them: `pip install nvidia-cublas-cu12 nvidia-cudnn-cu12`.
 
 **Subtitles are delayed and getting further behind real-time**
-Your model is bigger than your hardware can handle in real-time. Either pick a smaller model in the popup, or switch to GPU device. End-to-end latency on CPU with `small` is ~3-5s and grows under dense speech.
+The ASR engine is fixed (Cohere Transcribe 2 Nano — the model picker was removed with Whisper), so the levers left are device and translation load: switch Device to `Auto` (GPU when available), or set Task to `Transcribe only` to skip the translation stage. CPU-only runs lag ~3-5s and grow under dense speech.
 
 **Subtitles repeat the last word over and over when the video pauses**
 Should be fixed in current version (silence gate). If it returns, check that `backend/server.py` has the `SILENCE_RMS` constant and the `_handle_chunk` helper.
@@ -208,8 +281,15 @@ kami-subs/
 └── backend/
     ├── server.py              # FastAPI + WebSocket + whisper + translator
     ├── config.py              # env-driven runtime config
-    └── requirements.txt
+    ├── vad_endpoint.py        # VAD utterance segmentation (silero63 / firered / bundled)
+    ├── requirements.txt
+    ├── requirements-dev.txt   # pytest — install once to run the test suite
+    ├── pytest.ini
+    ├── conftest.py            # shared fixtures (16 kHz wav loader, synthetic speech)
+    └── test_*.py              # pytest suite — see Tests above
 ```
+
+(`extension/` also carries `package.json` + `test/` — the node:test suite described above.)
 
 ---
 

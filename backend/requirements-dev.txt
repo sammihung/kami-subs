@@ -1,0 +1,4 @@
+# Dev/test dependencies (not needed at runtime).
+# Install:  .venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+# Run:      .venv/Scripts/python.exe -m pytest
+pytest>=8

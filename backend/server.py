@@ -23,6 +23,13 @@ import os
 import re
 import sys
 import time
+
+# Keep CJK subtitles readable in redirected log files on Windows: the console
+# codepage (cp950) mangles UTF-8 log output otherwise. The WS protocol is
+# always UTF-8 JSON regardless — this only affects log files / stderr.
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -92,16 +99,26 @@ def _register_nvidia_dll_dirs() -> None:
         except OSError as e:
             print(f"[kami-subs] failed to preload {name}: {e}")
 
-_register_nvidia_dll_dirs()
+# The nvidia pip-package DLL preloader exists for ctranslate2 (faster-whisper).
+# torch 2.11+cu128 bundles its own CUDA/cuDNN DLLs in torch/lib; preloading the
+# older nvidia-package cublas first makes torch's cudnn_cnn64_9.dll resolve
+# against the wrong cublas → WinError 127 (procedure not found). Only register
+# the legacy dirs for the whisper engine.
+from config import ENGINE as _ENGINE_FOR_DLLS  # noqa: E402
+
+if _ENGINE_FOR_DLLS != "cohere":
+    _register_nvidia_dll_dirs()
 
 import numpy as np
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 from config import (
-    MODEL_SIZE, DEVICE, COMPUTE_TYPE, TRANSLATOR, NLLB_MODEL,
+    ENGINE, MODEL_SIZE, DEVICE, COMPUTE_TYPE, TRANSLATOR, NLLB_MODEL,
+    LLM_BASE_URL, LLM_MODEL, LLM_TIMEOUT_S, llm_key,
     HOST, PORT, SAMPLE_RATE, VAD_FILTER, MAX_CHUNK_LAG_S,
-    SENTENCE_MAX_CHARS,
+    SENTENCE_MAX_CHARS, ENDPOINT_MODE, MIN_SILENCE_MS, MAX_UTTERANCE_S,
 )
+from vad_endpoint import VadEndpointer
 
 log = logging.getLogger("kami-subs")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -115,6 +132,12 @@ def get_model():
     if _model is not None:
         return _model
     from faster_whisper import WhisperModel
+
+    log.warning("ENGINE=whisper requested, but the whisper weights were deleted "
+                "from this machine — faster-whisper will re-download %s (~1.6GB) "
+                "from HuggingFace on first use. The default engine is cohere "
+                "(Cohere Transcribe 2 Nano); prefer KAMI_ENGINE=cohere.",
+                MODEL_SIZE)
 
     # Build an attempt list. "cuda"/"auto" try the GPU first then fall back to
     # CPU so a missing CUDA lib (or a stale "cpu" setting that should've been
@@ -206,6 +229,7 @@ _NLLB_LANG = {
     "ar": "arb_Arab", "en": "eng_Latn", "es": "spa_Latn", "fr": "fra_Latn",
     "de": "deu_Latn", "tr": "tur_Latn", "it": "ita_Latn", "pt": "por_Latn",
     "ru": "rus_Cyrl", "ja": "jpn_Jpan", "ko": "kor_Hang", "zh": "zho_Hans",
+    "zh-TW": "zho_Hant", "zh-CN": "zho_Hans",
     "hi": "hin_Deva", "fa": "pes_Arab", "ur": "urd_Arab", "nl": "nld_Latn",
 }
 
@@ -278,16 +302,126 @@ def _translate_nllb(text: str, src: str, tgt: str) -> str:
                             skip_special_tokens=True)
 
 
+# deep-translator's Google backend only accepts region-qualified Chinese codes.
+_GOOGLE_LANG = {"zh": "zh-CN", "zh-TW": "zh-TW", "zh-CN": "zh-CN"}
+
+
 def _translate_google(text: str, src: str, tgt: str) -> str:
     from deep_translator import GoogleTranslator
-    src_arg = "auto" if src in (None, "", "auto") else src
-    return GoogleTranslator(source=src_arg, target=tgt).translate(text)
+    src_arg = "auto" if src in (None, "", "auto") else _GOOGLE_LANG.get(src, src)
+    tgt_arg = _GOOGLE_LANG.get(tgt, tgt)
+    return GoogleTranslator(source=src_arg, target=tgt_arg).translate(text)
 
 
-def translate(text: str, src: str, tgt: str) -> str:
+# ----- optional LLM translation (local OpenAI-compatible server) -------------
+_LLM_CLIENT = None
+_llm_fail_streak = 0
+_llm_disabled_until = 0.0
+
+_LLM_LANG_NAME = {
+    "zh": "Chinese", "zh-TW": "Traditional Chinese", "zh-CN": "Simplified Chinese",
+    "en": "English", "ar": "Arabic", "ja": "Japanese", "ko": "Korean",
+    "es": "Spanish", "fr": "French", "de": "German", "ru": "Russian",
+    "pt": "Portuguese", "vi": "Vietnamese", "th": "Thai", "id": "Indonesian",
+}
+
+
+def _llm_request(text: str, src: str, tgt: str, context: str = "") -> str:
+    global _LLM_CLIENT
+    if _LLM_CLIENT is None:
+        import httpx
+        _LLM_CLIENT = httpx.Client(
+            base_url=LLM_BASE_URL,
+            timeout=httpx.Timeout(LLM_TIMEOUT_S),
+            headers={"Authorization": f"Bearer {llm_key()}"},
+        )
+    tgt_name = _LLM_LANG_NAME.get(tgt, tgt)
+    src_name = _LLM_LANG_NAME.get(src or "", "")
+    system = (
+        "You translate live-stream subtitles. Translate the user's text "
+        f"from {src_name or 'the source language'} into {tgt_name}. "
+        "Output ONLY the translation: natural, concise spoken-subtitle "
+        "style. No quotes, no explanations, no romanization."
+    )
+    if context:
+        # Previous-sentence context: lets the LLM repair short-window ASR
+        # mishearings and phrase splits across chunk boundaries.
+        system += (
+            " A preceding transcript line may be provided as context. Streaming "
+            "ASR splits phrases across lines, so the current line may continue "
+            "a thought from the context (e.g., context ends with 'testing real' "
+            "and the current line starts with 'time subtitles' — together they "
+            "mean 'testing real-time subtitles'). Use the context to repair "
+            "mishearings and resolve such splits, then translate only the "
+            "current line — never repeat or add the context line's own content."
+        )
+        user = (
+            "Preceding line (streaming transcript — may be cut mid-phrase; "
+            "use as context only, do not translate it):\n"
+            f"{context}\n\nCurrent line to translate:\n{text}"
+        )
+    else:
+        user = text
+    resp = _LLM_CLIENT.post("/chat/completions", json={
+        "model": LLM_MODEL,
+        "temperature": 0,
+        "max_tokens": 300,
+        "stream": False,
+        # Qwen4 thinking models spend the token budget on reasoning_content
+        # first; on longer lines the budget runs out before any content is
+        # produced and the response comes back empty (circuit breaker then
+        # hands over to NLLB). Thinking is useless for one-line subtitle
+        # translation, so ask for it off: ~3x faster and frees the parallel-1
+        # server queue sooner. Servers that ignore the key behave as before.
+        "chat_template_kwargs": {"enable_thinking": False},
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+    })
+    resp.raise_for_status()
+    out = (resp.json()["choices"][0]["message"]["content"] or "").strip()
+    if not out:
+        raise ValueError("empty LLM response")
+    return out
+
+
+def _translate_llm(text: str, src: str, tgt: str, context: str = "") -> str:
+    """LLM translate with a circuit breaker.
+
+    The local LLM server usually runs --parallel 1 (it may be busy serving the
+    agent session), so queued requests can wait behind that generation and blow
+    past the client timeout. After three consecutive failures we stop probing
+    for 45s and let NLLB cover — subtitle lines then stay fast instead of
+    stalling on a queued request every chunk. When the LLM server goes idle the
+    next probe succeeds and qwen4 takes over again.
+    """
+    global _llm_fail_streak, _llm_disabled_until
+    if time.monotonic() < _llm_disabled_until:
+        raise RuntimeError("llm circuit open (server busy/unreachable)")
+    try:
+        out = _llm_request(text, src, tgt, context)
+    except Exception as e:
+        _llm_fail_streak += 1
+        if _llm_fail_streak >= 3:
+            _llm_disabled_until = time.monotonic() + 45.0
+            _llm_fail_streak = 0
+            log.warning("llm translation failed 3x (%s) — circuit open 45s, NLLB takes over", e)
+        raise
+    _llm_fail_streak = 0
+    return out
+
+
+def translate(text: str, src: str, tgt: str, context: str = "") -> str:
     if not text.strip() or src == tgt or TRANSLATOR == "none":
         return text
     try:
+        if TRANSLATOR == "llm":
+            try:
+                return _translate_llm(text, src, tgt, context)
+            except Exception as e:
+                log.warning("llm translation unavailable (%s): %s — trying NLLB", src, e)
+                return _translate_nllb(text, src, tgt)
         if TRANSLATOR == "nllb":
             return _translate_nllb(text, src, tgt)
         if TRANSLATOR == "google":
@@ -313,6 +447,16 @@ class Session:
     # gap until then). No stacking of multiple sentences.
     pending: str = ""
     last_detected: str = "auto"
+    # Raw text of the most recently committed sentence. Handed to the LLM
+    # translator as context so it can disambiguate short-window mishearings
+    # (homophones, names, technical terms) from what preceded.
+    last_final: str = ""
+    # VAD utterance endpointer (ENDPOINT_MODE="vad"); created lazily in
+    # _handle_vad_chunk once the config message has fixed the sample rate.
+    endpointer: VadEndpointer | None = None
+    # Guards for one-shot error reporting in VAD mode (review F4/F5).
+    sr_warned: bool = False
+    vad_err_sent: bool = False
 
 
 # Sentence-final marks across the languages we caption — Latin, Arabic (؟ ،),
@@ -328,6 +472,13 @@ def transcribe_chunk(session: Session, pcm_int16: np.ndarray) -> tuple[str, str]
     """Returns (raw_text, detected_lang)."""
     if pcm_int16.size == 0:
         return "", session.source_lang or "auto"
+    if ENGINE == "cohere":
+        # Cohere Transcribe 2 Nano: offline chunk transcription, no whisper
+        # weights involved. Auto language detection returns no label upstream,
+        # so lang_label echoes the requested language (or "auto").
+        from cohere_asr import transcribe as cohere_transcribe
+        lang = None if session.source_lang in (None, "", "auto") else session.source_lang
+        return cohere_transcribe(pcm_int16, lang)
     audio = pcm_int16.astype(np.float32) / 32768.0
     model = get_model()
     lang = None if session.source_lang in (None, "", "auto") else session.source_lang
@@ -361,11 +512,14 @@ async def _render(session: Session, loop) -> str:
     Returns the translated text (or the raw text when no translation applies)."""
     if not session.pending:
         return ""
+    if session.task == "transcribe":
+        return session.pending  # transcribe-only mode: skip the translation stage
     src = session.last_detected if session.source_lang == "auto" else session.source_lang
     if session.task == "translate" and session.target_lang == "en":
         return session.pending   # whisper already produced English
     return await loop.run_in_executor(
-        None, translate, session.pending, src, session.target_lang
+        None, translate, session.pending, src, session.target_lang,
+        session.last_final,
     )
 
 
@@ -389,7 +543,80 @@ async def commit_pending(ws: WebSocket, session: Session, loop) -> None:
     partial = await _render(session, loop)
     log.info("commit #%d raw=%r out=%r", session.chunk_id, session.pending, partial)
     await _send_line(ws, session, partial, is_final=True)
+    session.last_final = session.pending  # LLM context for the next sentence
     session.pending = ""
+
+
+async def _handle_vad_chunk(
+    ws: WebSocket, session: Session, loop, pcm: np.ndarray, cid: int
+) -> None:
+    """VAD-mode chunk handler: feed the utterance endpointer, transcribe
+    complete utterances, finalize the line on pauses.
+
+    Replaces fixed-clock transcription (which cut words mid-phoneme at chunk
+    boundaries) with Silero-VAD segmentation. The downstream sentence buffer,
+    translation, hallucination filter and overlay are unchanged — they just
+    receive whole utterances instead of 1s shards.
+    """
+    # Review F4: faster-whisper's bundled Silero model is 16 kHz-specific and
+    # performs NO rate validation — a wrong sample rate yields nonsense
+    # probabilities with no exception (silent caption death). The extension
+    # always sends 16 kHz; anything else is a protocol violation — surface it
+    # loudly, once, instead of failing silently.
+    if session.sample_rate != SAMPLE_RATE:
+        if not session.sr_warned:
+            session.sr_warned = True
+            log.error("VAD mode requires 16 kHz audio, got %d Hz — dropping chunks",
+                      session.sample_rate)
+            await ws.send_text(json.dumps({
+                "type": "error",
+                "message": f"VAD mode requires 16 kHz audio (got {session.sample_rate} Hz)",
+            }, ensure_ascii=False))
+        return
+
+    if session.endpointer is None:
+        session.endpointer = VadEndpointer(
+            sample_rate=session.sample_rate,
+            min_silence_ms=MIN_SILENCE_MS,
+            max_utterance_s=MAX_UTTERANCE_S,
+        )
+        log.info("vad endpointing on (backend=%s min_silence=%dms max_utterance=%.1fs sr=%d)",
+                 session.endpointer.backend, MIN_SILENCE_MS, MAX_UTTERANCE_S, session.sample_rate)
+
+    ep = session.endpointer
+    for ev in ep.feed(pcm):
+        if ev["type"] == "utterance":
+            upcm = ev["pcm"]
+            if upcm.size < session.sample_rate // 4:   # < 0.25s — skip blips
+                continue
+            raw, detected = await loop.run_in_executor(None, transcribe_chunk, session, upcm)
+            if not raw:
+                continue
+            if looks_like_hallucination(raw):
+                log.info("vad #%d: hallucination filter dropped raw=%r", cid, raw)
+                continue
+            session.last_detected = detected
+            session.pending = (session.pending + " " + raw).strip() if session.pending else raw
+            partial = await _render(session, loop)
+            await _send_line(ws, session, partial, is_final=False)
+            log.info("vad #%d: utterance raw=%r out=%r", cid, raw, partial)
+            if ends_sentence(session.pending) or len(session.pending) >= SENTENCE_MAX_CHARS:
+                await commit_pending(ws, session, loop)
+        elif ev["type"] == "trailing_silence":
+            # A pause ended the thought — finalize so the next utterance starts
+            # a fresh line (overlay clears itself after CLEAR_AFTER_MS).
+            await commit_pending(ws, session, loop)
+
+    # Review F5: a persistently failing VAD (model load error, corrupted state)
+    # would silently stall subtitles forever. Tell the client once and log it.
+    if ep.failures >= 5 and not session.vad_err_sent:
+        session.vad_err_sent = True
+        log.error("silero VAD failed %d consecutive times — subtitles may stall",
+                  ep.failures)
+        await ws.send_text(json.dumps({
+            "type": "error",
+            "message": "VAD engine failing repeatedly — subtitles may stall (see server log)",
+        }, ensure_ascii=False))
 
 
 async def _handle_chunk(
@@ -410,6 +637,11 @@ async def _handle_chunk(
         return
 
     pcm = np.frombuffer(raw_bytes, dtype=np.int16)
+
+    # VAD endpointing mode: segment on speech boundaries, not the clock.
+    if ENDPOINT_MODE == "vad":
+        await _handle_vad_chunk(ws, session, loop, pcm, cid)
+        return
 
     if pcm.size:
         rms = float(np.sqrt(np.mean((pcm.astype(np.float32) / 32768.0) ** 2)))
@@ -478,9 +710,19 @@ async def handle_socket(ws: WebSocket):
                     session.source_lang = cfg.get("sourceLang", "auto") or "auto"
                     session.target_lang = cfg.get("targetLang", "ar") or "ar"
                     session.task = cfg.get("task", "transcribe") or "transcribe"
-                    log.info("config: rate=%s src=%s tgt=%s task=%s",
+                    log.info("config: rate=%s src=%s tgt=%s task=%s | engine=%s translator=%s llm_timeout=%.1fs",
                              session.sample_rate, session.source_lang,
-                             session.target_lang, session.task)
+                             session.target_lang, session.task,
+                             ENGINE, TRANSLATOR, LLM_TIMEOUT_S)
+                    # Review F2: negotiate the capture chunk size with the
+                    # client. VAD mode segments utterances server-side and
+                    # wants fine 1 s granularity; fixed mode transcribes each
+                    # chunk directly and needs the 3 s window for Cohere
+                    # acoustic context (1 s windows cause mishearings).
+                    await ws.send_text(json.dumps({
+                        "type": "config_ok",
+                        "chunkSeconds": 1.0 if ENDPOINT_MODE == "vad" else 3.0,
+                    }))
             except json.JSONDecodeError:
                 pass
 
@@ -539,7 +781,11 @@ async def handle_socket(ws: WebSocket):
 async def lifespan(_app: FastAPI):
     # Warm the model up front so the first chunk isn't slow.
     try:
-        get_model()
+        if ENGINE == "cohere":
+            from cohere_asr import get_engine
+            get_engine()
+        else:
+            get_model()
     except Exception as e:
         log.warning("model warmup failed: %s", e)
     yield

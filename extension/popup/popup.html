@@ -15,83 +15,105 @@
       <button id="toggle" class="primary">Start</button>
       <div id="status" class="status idle">Idle</div>
       <div id="backendStatus" class="backend-status idle">Backend: unknown</div>
+      <details id="logBox" class="logbox" hidden>
+        <summary>Backend logs</summary>
+        <pre id="logTail"></pre>
+      </details>
 
       <section class="settings">
-        <label>
-          Source language
-          <select id="sourceLang">
-            <option value="auto" selected>Auto detect</option>
-            <option value="en">English</option>
-            <option value="es">Spanish</option>
-            <option value="fr">French</option>
-            <option value="de">German</option>
-            <option value="ja">Japanese</option>
-            <option value="ko">Korean</option>
-            <option value="zh">Chinese</option>
-            <option value="tr">Turkish</option>
-            <option value="hi">Hindi</option>
-          </select>
-        </label>
+        <div class="group">
+          <h2>Overlay</h2>
+          <label>
+            <!-- one flex item: .settings label is flex-column, so bare text nodes
+                 and the value span would each wrap onto their own line -->
+            <span>Font size <span id="fontSizeVal">28</span>px</span>
+            <input type="range" id="fontSize" min="14" max="56" step="2" value="28" />
+          </label>
+          <label>
+            Position
+            <select id="position">
+              <option value="bottom" selected>Bottom</option>
+              <option value="top">Top</option>
+            </select>
+          </label>
+          <label class="switch">
+            <span>Bilingual (original + translation)</span>
+            <input type="checkbox" id="bilingual" checked />
+          </label>
+        </div>
 
-        <label>
-          Target language
-          <select id="targetLang">
-            <option value="ar" selected>Arabic</option>
-            <option value="en">English</option>
-            <option value="es">Spanish</option>
-            <option value="fr">French</option>
-            <option value="de">German</option>
-            <option value="tr">Turkish</option>
-          </select>
-        </label>
+        <div class="group">
+          <h2>Audio &amp; translation</h2>
+          <p class="hint">Language, task, translator &amp; device apply on the next Start. Font, position &amp; bilingual apply immediately.</p>
+          <label>
+            Source language
+            <select id="sourceLang">
+              <option value="auto" selected>Auto detect</option>
+              <option value="en">English</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="ja">Japanese</option>
+              <option value="ko">Korean</option>
+              <option value="zh">Chinese</option>
+              <option value="tr">Turkish</option>
+              <option value="hi">Hindi</option>
+            </select>
+          </label>
+          <label>
+            Target language
+            <select id="targetLang">
+              <option value="ar">Arabic</option>
+              <option value="en">English</option>
+              <option value="es">Spanish</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="zh-TW" selected>Chinese (Traditional)</option>
+              <option value="zh-CN">Chinese (Simplified)</option>
+              <option value="ja">Japanese</option>
+              <option value="ko">Korean</option>
+              <option value="tr">Turkish</option>
+              <option value="ru">Russian</option>
+              <option value="pt">Portuguese</option>
+              <option value="vi">Vietnamese</option>
+              <option value="th">Thai</option>
+              <option value="id">Indonesian</option>
+            </select>
+          </label>
+          <label>
+            Task
+            <select id="task">
+              <option value="translate" selected>Translate (transcribe + translate)</option>
+              <option value="transcribe">Transcribe only (no translation)</option>
+            </select>
+          </label>
+          <label>
+            Translator
+            <select id="translator">
+              <option value="llm" selected>LLM local (Strata Qwen4-35B, auto-fallback)</option>
+              <option value="nllb">NLLB local (offline, better Arabic)</option>
+              <option value="google">Google (online, zero setup)</option>
+              <option value="none">None (no translation)</option>
+            </select>
+          </label>
+          <label>
+            Device
+            <select id="device">
+              <option value="auto" selected>Auto (GPU if available)</option>
+              <option value="cuda">GPU (CUDA)</option>
+              <option value="cpu">CPU (slow — expect lag)</option>
+            </select>
+          </label>
+          <p class="hint">ASR: <strong>Cohere Transcribe 2 Nano</strong> — fixed.</p>
+        </div>
 
-        <label>
-          Font size <span id="fontSizeVal">28</span>px
-          <input type="range" id="fontSize" min="14" max="56" step="2" value="28" />
-        </label>
-
-        <label>
-          Position
-          <select id="position">
-            <option value="bottom" selected>Bottom</option>
-            <option value="top">Top</option>
-          </select>
-        </label>
-
-        <label>
-          Whisper model
-          <select id="model">
-            <option value="tiny">tiny (fastest, CPU)</option>
-            <option value="base">base</option>
-            <option value="small">small</option>
-            <option value="medium">medium</option>
-            <option value="large-v3-turbo" selected>large-v3-turbo (recommended, GPU)</option>
-            <option value="large-v3">large-v3 (best, slowest)</option>
-          </select>
-        </label>
-
-        <label>
-          Device
-          <select id="device">
-            <option value="auto" selected>Auto (GPU if available)</option>
-            <option value="cuda">GPU (CUDA)</option>
-            <option value="cpu">CPU (slow — turbo not real-time)</option>
-          </select>
-        </label>
-
-        <label>
-          Translator
-          <select id="translator">
-            <option value="nllb" selected>NLLB local (offline, better Arabic)</option>
-            <option value="google">Google (online, zero setup)</option>
-            <option value="none">None (no translation)</option>
-          </select>
-        </label>
-
-        <label>
-          Backend URL
-          <input type="text" id="backendUrl" value="ws://127.0.0.1:8765/ws" />
-        </label>
+        <div class="group">
+          <h2>Advanced</h2>
+          <label>
+            Backend URL
+            <input type="text" id="backendUrl" value="ws://127.0.0.1:8766/ws" />
+          </label>
+        </div>
       </section>
     </main>
 

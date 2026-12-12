@@ -24,3 +24,18 @@
 #kami-subs-overlay.kami-visible { opacity: 1; }
 #kami-subs-overlay.kami-error { background: rgba(120, 20, 20, 0.85); }
 #kami-subs-overlay .kami-subs-text { display: inline-block; }
+
+/* Bilingual mode: translation line on top, whisper source line below it. */
+#kami-subs-overlay.kami-bilingual {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+}
+#kami-subs-overlay .kami-subs-orig {
+  display: none;
+  font-size: 0.6em;
+  font-weight: 400;
+  opacity: 0.78;
+  line-height: 1.3;
+}
+#kami-subs-overlay.kami-bilingual .kami-subs-orig { display: block; }

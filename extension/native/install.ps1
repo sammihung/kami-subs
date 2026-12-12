@@ -29,9 +29,11 @@ if (-not (Test-Path $Template))    { throw "template missing: $Template" }
 if (-not (Test-Path $LauncherBat)) { throw "launcher.bat missing: $LauncherBat" }
 
 # Render template — JSON requires forward slashes or escaped backslashes.
+# NOTE: write WITHOUT BOM — PowerShell 5.1's `Set-Content -Encoding UTF8`
+# prepends a BOM that Chrome's native-messaging JSON parser rejects.
 $bat = $LauncherBat -replace '\\', '\\'
-(Get-Content $Template -Raw) -replace '__LAUNCHER_BAT_PATH__', $bat |
-    Set-Content -Path $Manifest -Encoding UTF8 -NoNewline
+$rendered = (Get-Content $Template -Raw) -replace '__LAUNCHER_BAT_PATH__', $bat
+[System.IO.File]::WriteAllText($Manifest, $rendered, (New-Object System.Text.UTF8Encoding($false)))
 
 Write-Host "wrote $Manifest"
 

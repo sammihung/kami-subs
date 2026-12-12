@@ -14,6 +14,12 @@ backend/.nllb_ct2/
 extension/native/.private_key.pem
 extension/native/com.kamisubs.host.json
 
+# Dev/test artifacts: e2e + probe server logs, generated audio, model drops.
+*.log
+backend/pretrained_models/
+backend/test_e2e.wav
+backend/llm_test_result.txt
+
 # Packed extension artifacts (Chrome's Pack Extension output).
 # extension.pem in particular is the CRX signing private key — never commit.
 extension.crx

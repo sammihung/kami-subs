@@ -11,22 +11,25 @@ const els = {
   fontSize: $('fontSize'),
   fontSizeVal: $('fontSizeVal'),
   position: $('position'),
+  bilingual: $('bilingual'),
   backendUrl: $('backendUrl'),
-  model: $('model'),
   device: $('device'),
   translator: $('translator'),
+  task: $('task'),
+  logBox: $('logBox'),
+  logTail: $('logTail'),
 };
 
 const DEFAULTS = {
   sourceLang: 'auto',
-  targetLang: 'ar',
+  targetLang: 'zh-TW',
   fontSize: 28,
   position: 'bottom',
-  backendUrl: 'ws://127.0.0.1:8765/ws',
+  bilingual: true,
+  backendUrl: 'ws://127.0.0.1:8766/ws',
   task: 'translate',
-  model: 'large-v3-turbo',
   device: 'auto',
-  translator: 'nllb',
+  translator: 'llm',
 };
 
 // compute_type pairs naturally with device — float16 on GPU, int8 on CPU.
@@ -42,10 +45,11 @@ async function loadSettings() {
   els.fontSize.value = s.fontSize;
   els.fontSizeVal.textContent = s.fontSize;
   els.position.value = s.position;
+  els.bilingual.checked = s.bilingual !== false;
   els.backendUrl.value = s.backendUrl;
-  els.model.value = s.model;
   els.device.value = s.device;
   els.translator.value = s.translator;
+  els.task.value = s.task || DEFAULTS.task;
   return s;
 }
 
@@ -56,9 +60,10 @@ async function saveSettings() {
     targetLang: els.targetLang.value,
     fontSize: parseInt(els.fontSize.value, 10),
     position: els.position.value,
+    bilingual: els.bilingual.checked,
+    engine: 'cohere', // the only engine; whisper weights were deleted
     backendUrl: els.backendUrl.value.trim() || DEFAULTS.backendUrl,
-    task: 'translate',
-    model: els.model.value,
+    task: els.task.value || DEFAULTS.task,
     device,
     compute: computeFor(device),
     translator: els.translator.value,
@@ -86,10 +91,22 @@ function setBackendStatus(state, info) {
   els.backendStatus.className = 'backend-status ' + cls;
 }
 
+async function refreshLogs() {
+  try {
+    const res = await chrome.runtime.sendMessage({ target: 'background', type: 'backend:logs' });
+    if (res && Array.isArray(res.lines) && res.lines.length) {
+      els.logBox.hidden = false;
+      els.logTail.textContent = res.lines.join('\n');
+      els.logTail.scrollTop = els.logTail.scrollHeight;
+    }
+  } catch (e) { /* service worker still starting — retry on next poll */ }
+}
+
 async function refresh() {
   const res = await chrome.runtime.sendMessage({ target: 'background', type: 'capture:status' });
   if (!res) return;
   setBackendStatus(res.backendState, res.backendInfo);
+  refreshLogs();
   if (res.isCapturing) {
     els.toggle.textContent = 'Stop';
     els.toggle.classList.add('stop');
@@ -111,28 +128,35 @@ async function refresh() {
 setInterval(refresh, 1000);
 
 async function onToggle() {
-  const settings = await saveSettings();
-  const status = await chrome.runtime.sendMessage({ target: 'background', type: 'capture:status' });
-  if (status && status.isCapturing) {
-    await chrome.runtime.sendMessage({ target: 'background', type: 'capture:stop' });
-  } else {
-    const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (!tabs.length) return setStatus('No active tab', 'error');
-    const res = await chrome.runtime.sendMessage({
-      target: 'background',
-      type: 'capture:start',
-      tabId: tabs[0].id,
-      settings
-    });
-    if (res && !res.ok) setStatus(res.error || 'Failed to start', 'error');
+  // Guard against double-clicks firing two capture:start/stop messages while
+  // an async round-trip is in flight.
+  els.toggle.disabled = true;
+  try {
+    const settings = await saveSettings();
+    const status = await chrome.runtime.sendMessage({ target: 'background', type: 'capture:status' });
+    if (status && status.isCapturing) {
+      await chrome.runtime.sendMessage({ target: 'background', type: 'capture:stop' });
+    } else {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!tabs.length) { setStatus('No active tab', 'error'); return; }
+      const res = await chrome.runtime.sendMessage({
+        target: 'background',
+        type: 'capture:start',
+        tabId: tabs[0].id,
+        settings
+      });
+      if (res && !res.ok) setStatus(res.error || 'Failed to start', 'error');
+    }
+    await refresh();
+  } finally {
+    els.toggle.disabled = false;
   }
-  await refresh();
 }
 
 els.fontSize.addEventListener('input', () => {
   els.fontSizeVal.textContent = els.fontSize.value;
 });
-['sourceLang','targetLang','fontSize','position','backendUrl','model','device','translator'].forEach(k => {
+['sourceLang','targetLang','fontSize','position','bilingual','backendUrl','device','translator','task'].forEach(k => {
   els[k].addEventListener('change', saveSettings);
 });
 els.toggle.addEventListener('click', onToggle);

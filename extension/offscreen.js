@@ -1,6 +1,7 @@
 // Kami Subs — offscreen document
 // Captures tab audio via the streamId provided by background.js,
-// chunks it into ~3s windows, sends as 16kHz mono PCM over WebSocket to the backend,
+// chunks it into short windows (1s in VAD mode; the server may raise this to 3s
+// for fixed-clock mode), sends as 16kHz mono PCM over WebSocket to the backend,
 // forwards transcripts back to background.js -> content overlay.
 
 let mediaStream = null;
@@ -16,13 +17,18 @@ let reconnectTimer = null;
 const MAX_RECONNECT_DELAY_MS = 5000;
 
 // We buffer 16kHz mono Float32 samples until we hit CHUNK_SECONDS, then emit a chunk.
-// 1.0s keeps latency tight on GPU (large-v3-turbo transcribes a 1s chunk in
-// well under real-time). The backend re-assembles chunks into whole sentences
-// before translating, so a small chunk no longer hurts translation quality.
-// Bump back to 2.5–3s if CPU-bound to avoid backlog.
 const TARGET_SAMPLE_RATE = 16000;
-const CHUNK_SECONDS = 1.0;
-const CHUNK_SAMPLES = TARGET_SAMPLE_RATE * CHUNK_SECONDS;
+// Chunk size is negotiated at config time (server -> config_ok.chunkSeconds):
+//   1.0s  VAD mode (default) — the server's VAD endpointer does the real
+//         segmentation from this stream, so smaller chunks = finer endpointing
+//         resolution and faster pause detection.
+//   3.0s  fixed-clock mode — each chunk is transcribed directly and Cohere
+//         needs the larger acoustic context to avoid short-window mishearings
+//         ("testing real-time" → "casting real" at 1s windows); a 3s chunk
+//         still transcribes in ~0.2s on GPU, so captions stay well under real-time.
+// The pre-ack default is 1.0; the ack usually arrives within milliseconds.
+let CHUNK_SECONDS = 1.0;
+let CHUNK_SAMPLES = TARGET_SAMPLE_RATE * CHUNK_SECONDS;
 let chunkBuffer = new Float32Array(0);
 
 function concatFloat32(a, b) {
@@ -72,7 +78,7 @@ function scheduleReconnect() {
 }
 
 function openSocket() {
-  const url = (settings && settings.backendUrl) || 'ws://127.0.0.1:8765/ws';
+  const url = (settings && settings.backendUrl) || 'ws://127.0.0.1:8766/ws';
   ws = new WebSocket(url);
   ws.binaryType = 'arraybuffer';
 
@@ -96,8 +102,19 @@ function openSocket() {
           target: 'background',
           type: 'transcript',
           text: data.text,
+          raw: data.raw || '',
+          detectedLang: data.detectedLang || '',
+          bilingual: !(settings && settings.bilingual === false),
           isFinal: !!data.isFinal
         });
+      } else if (data.type === 'config_ok') {
+        // Server-advertised capture chunk size for the active endpointing mode
+        // (1.0s VAD / 3.0s fixed-clock). Applied before audio flows in practice.
+        if (data.chunkSeconds > 0 && data.chunkSeconds !== CHUNK_SECONDS) {
+          CHUNK_SECONDS = data.chunkSeconds;
+          CHUNK_SAMPLES = TARGET_SAMPLE_RATE * CHUNK_SECONDS;
+          console.log('[kami-subs offscreen] chunk size ->', CHUNK_SECONDS, 's');
+        }
       } else if (data.type === 'error') {
         chrome.runtime.sendMessage({
           target: 'background',
@@ -135,9 +152,10 @@ function openSocket() {
 }
 
 function sendChunkIfReady() {
-  while (chunkBuffer.length >= CHUNK_SAMPLES) {
-    const chunk = chunkBuffer.slice(0, CHUNK_SAMPLES);
-    chunkBuffer = chunkBuffer.slice(CHUNK_SAMPLES);
+  const need = CHUNK_SAMPLES;
+  while (chunkBuffer.length >= need) {
+    const chunk = chunkBuffer.slice(0, need);
+    chunkBuffer = chunkBuffer.slice(need);
     const pcm16 = float32ToInt16(chunk);
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(pcm16.buffer);
