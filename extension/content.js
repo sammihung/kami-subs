@@ -7,6 +7,13 @@ const MAX_VISIBLE_CHARS = 180;
 // talking, updates land ~every second and keep resetting this timer, so the
 // line stays put; it only fades once speech actually stops for a few seconds.
 const CLEAR_AFTER_MS = 4000;
+// Minimum on-screen time for a committed line before the NEXT sentence may
+// replace it. Short pauses between utterances make the backend commit early,
+// so without a floor the previous line vanishes before it can be read. The
+// hold only gates replacements by a new sentence: updates that finalize or
+// grow the line already on screen apply immediately, so live-caption feel
+// (and translation latency) are untouched.
+const MIN_LINE_MS = 2000;
 
 // Per-span base direction from the first strong (letter) character: the
 // Hebrew/Arabic blocks are RTL, everything else renders LTR. Replaces the old
@@ -27,6 +34,11 @@ let overlayEl = null;
 let textEl = null;
 let origEl = null;
 let hideTimer = null;
+// Min-hold state for committed lines (see MIN_LINE_MS).
+let lineShownAt = 0;      // when the currently displayed text was applied
+let lineIsFinal = false;  // was that text a committed (final) sentence?
+let holdTimer = null;     // pending swap to the newest held text
+let pendingHold = null;   // {text, raw, isFinal} waiting out the min-hold
 let trackedVideo = null;
 let resizeObserver = null;
 let scrollHandler = null;
@@ -165,6 +177,9 @@ function mount(settings) {
 
 function unmount() {
   if (hideTimer) { clearTimeout(hideTimer); hideTimer = null; }
+  if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+  pendingHold = null;
+  lineIsFinal = false;
   untrackVideo();
   // Belt-and-suspenders: remove every #kami-subs-overlay in the DOM, not just
   // the one we hold a ref to (defensive against orphans from previous loads).
@@ -176,7 +191,31 @@ function unmount() {
   lastRaw = '';
 }
 
-function setText(text, raw) {
+function setText(text, raw, isFinal) {
+  // A committed line on screen means anything arriving next belongs to the
+  // following sentence — hold it MIN_LINE_MS so readers get their time.
+  // Everything else (growing partials, the final form of the shown line)
+  // applies right away.
+  const t0 = (text || '').trim();
+  if (t0 && lineIsFinal) {
+    const wait = MIN_LINE_MS - (Date.now() - lineShownAt);
+    if (wait > 0) {
+      pendingHold = { text, raw, isFinal };
+      if (!holdTimer) holdTimer = setTimeout(flushHold, wait);
+      return;
+    }
+  }
+  applyText(text, raw, isFinal);
+}
+
+function flushHold() {
+  holdTimer = null;
+  const p = pendingHold;
+  pendingHold = null;
+  if (p) applyText(p.text, p.raw, p.isFinal);
+}
+
+function applyText(text, raw, isFinal) {
   if (!overlayEl) ensureOverlay(displaySettings);
   let t = (text || '').trim();
   let o = (raw || '').trim();
@@ -185,6 +224,9 @@ function setText(text, raw) {
     overlayEl.classList.remove('kami-visible', 'kami-bilingual');
     textEl.textContent = '';
     if (origEl) origEl.textContent = '';
+    lineIsFinal = false;
+    if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+    pendingHold = null;
     return;
   }
   if (t.length > MAX_VISIBLE_CHARS) t = '…' + t.slice(-MAX_VISIBLE_CHARS);
@@ -201,6 +243,8 @@ function setText(text, raw) {
     overlayEl.classList.toggle('kami-bilingual', !!showOrig);
   }
   overlayEl.classList.add('kami-visible');
+  lineShownAt = Date.now();
+  lineIsFinal = !!isFinal;
   positionOverlayOverVideo();
   // Reset the idle clear-timer on every update. The line persists through the
   // gaps between chunks but disappears once speech stops for CLEAR_AFTER_MS.
@@ -223,6 +267,9 @@ function showError(msg) {
   textEl.dir = detectDir(msg);
   overlayEl.classList.add('kami-visible', 'kami-error');
   if (hideTimer) clearTimeout(hideTimer);
+  if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; }
+  pendingHold = null;
+  lineIsFinal = false;
   // Same idle-clear behaviour as subtitle lines: the hint fades after
   // CLEAR_AFTER_MS of silence so it can never hang on screen forever when
   // the session goes quiet. The popup status line still surfaces the error.
@@ -241,7 +288,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     case 'ping':            sendResponse({ ok: true }); return true;
     case 'overlay:mount':   mount(msg.settings); break;
     case 'overlay:unmount': unmount(); break;
-    case 'overlay:text':    lastText = msg.text || ''; lastRaw = msg.raw || ''; setText(msg.text, msg.raw); break;
+    case 'overlay:text':    lastText = msg.text || ''; lastRaw = msg.raw || ''; setText(msg.text, msg.raw, msg.isFinal); break;
     case 'overlay:error':   showError(msg.message); break;
   }
 });

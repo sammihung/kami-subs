@@ -59,7 +59,7 @@ def test_defaults(load_config):
     assert cfg.SILENCE_CLEAR_CHUNKS == 3
     assert cfg.MAX_CHUNK_LAG_S == 3.0
     assert cfg.ENDPOINT_MODE == "vad"
-    assert cfg.MIN_SILENCE_MS == 500
+    assert cfg.MIN_SILENCE_MS == 800
     assert cfg.MAX_UTTERANCE_S == 4.0
     assert cfg.VAD_BACKEND == "silero63"
 

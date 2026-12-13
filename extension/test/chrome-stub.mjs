@@ -122,6 +122,7 @@ export function makeChrome(opts = {}) {
       },
     },
     storage: {
+      onChanged: new Emitter(),
       local: {
         set: async (obj) => { Object.assign(rec.storage, obj); rec.storageSets.push(obj); },
         get: async (keys) => {

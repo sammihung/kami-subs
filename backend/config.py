@@ -131,7 +131,11 @@ ENDPOINT_MODE = os.getenv("KAMI_ENDPOINT_MODE", "vad").lower()
 
 # Trailing silence (ms) that closes an utterance. Lower = snappier line
 # changes but risks splitting a pause mid-thought; higher = cleaner but laggier.
-MIN_SILENCE_MS = int(os.getenv("KAMI_MIN_SILENCE_MS", "500"))
+# 800 (was 500): a 500ms breath between phrases used to commit a line and
+# start a fresh one, so short lines vanished unread. The overlay adds a
+# MIN_LINE_MS floor on top; this value reduces mid-thought splits at the
+# source. Override with KAMI_MIN_SILENCE_MS if your speech pacing differs.
+MIN_SILENCE_MS = int(os.getenv("KAMI_MIN_SILENCE_MS", "800"))
 
 # Hard cap on one utterance (seconds). Continuous monologue longer than this is
 # split at the last internal pause, bounding subtitle latency. Trade-off: a cap

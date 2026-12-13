@@ -138,7 +138,7 @@ Set these before running `server.py` manually if you want to override defaults. 
 | `KAMI_VAD` | `true` | Silero VAD pre-filtering (set `false` to disable) |
 | `KAMI_ENDPOINT_MODE` | `vad` | `vad` = segment on speech pauses (utterances); `fixed` = legacy fixed-clock chunks |
 | `KAMI_VAD_BACKEND` | `silero63` | VAD backend for endpointing: `silero63`, `firered`, `bundled` (see [VAD backends](#vad-backends)) |
-| `KAMI_MIN_SILENCE_MS` | `500` | trailing silence that closes an utterance (vad mode) |
+| `KAMI_MIN_SILENCE_MS` | `800` | trailing silence that closes an utterance (vad mode); higher = fewer mid-thought line splits |
 | `KAMI_MAX_UTTERANCE_S` | `4.0` | hard cap on one utterance (vad mode) |
 
 ### VAD backends
